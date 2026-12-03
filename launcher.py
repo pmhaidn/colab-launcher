@@ -17,6 +17,14 @@ WORKER_SECRET = os.environ.get("WORKER_SECRET", "")
 GPU_TIERS = ["T4", "L4", "A100"]
 KARAOKE_REPO = os.environ.get("KARAOKE_REPO", "https://github.com/pmhaidn/karaoke-maker.git")
 
+# Application Default Credentials (authorized_user JSON from `gcloud auth application-default login`)
+ADC_JSON = os.environ.get("GOOGLE_ADC_JSON", "").strip()
+ADC_PATH = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+if ADC_JSON:
+    ADC_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ADC_PATH.write_text(ADC_JSON, encoding="utf-8")
+    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(ADC_PATH)
+
 # Persist colab-cli OAuth token if provided via env var
 COLAB_TOKEN_JSON = os.environ.get("COLAB_TOKEN_JSON", "").strip()
 if COLAB_TOKEN_JSON:
@@ -175,7 +183,7 @@ async def _provision_job() -> None:
     for gpu in GPU_TIERS:
         state.log(f"Thử `colab new -s {session_name} --gpu {gpu}`...")
         code, out, err = await _run_cmd(
-            ["colab", "new", "-s", session_name, "--gpu", gpu], timeout=120
+            ["colab", "--auth", "adc", "new", "-s", session_name, "--gpu", gpu], timeout=120
         )
         if out.strip():
             state.log(out.strip())
@@ -214,7 +222,7 @@ async def _provision_job() -> None:
     script_path.write_text(wrapper, encoding="utf-8")
 
     code, out, err = await _run_cmd(
-        ["colab", "exec", "-s", session_name, "-f", str(script_path)], timeout=1500
+        ["colab", "--auth", "adc", "exec", "-s", session_name, "-f", str(script_path)], timeout=1500
     )
     combined = out + "\n" + err
     for ln in combined.splitlines():
@@ -261,7 +269,7 @@ async def _provision_job() -> None:
 
 @app.get("/health")
 async def health():
-    token_exists = (Path.home() / ".config" / "colab-cli" / "token.json").exists()
+    token_exists = ADC_PATH.exists() or (Path.home() / ".config" / "colab-cli" / "token.json").exists()
     return {
         "ok": True,
         "service": "colab-cli-launcher",
