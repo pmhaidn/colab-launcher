@@ -90,7 +90,7 @@ pkill -f "cloudflared tunnel" || true
 nohup cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
 
 for i in $(seq 1 30); do
-  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | grep -v 'https://api\.trycloudflare\.com' | head -n 1 || true)
   if [ -n "$URL" ]; then
     echo "COMFYUI_READY_URL=$URL"
     exit 0
@@ -232,7 +232,7 @@ async def _provision_job() -> None:
         if ln.strip():
             state.log(ln.strip())
 
-    m = re.search(r"COMFYUI_READY_URL=(https://[^\s]+)", combined)
+    m = re.search(r"COMFYUI_READY_URL=(https://(?!api\.)[^\s]+)", combined)
     if not m:
         state.status = "error"
         state.error = "Không lấy được Tunnel URL từ Colab."
