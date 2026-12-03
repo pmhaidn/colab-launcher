@@ -169,6 +169,27 @@ async def _check_tunnel_alive(url: str) -> bool:
         return False
 
 
+async def _cleanup_orphan_sessions() -> None:
+    try:
+        import google.auth
+        import google.auth.transport.requests
+        import colab_cli.client as cl
+
+        creds, _ = google.auth.default(
+            scopes=[
+                "https://www.googleapis.com/auth/colaboratory",
+                "https://www.googleapis.com/auth/cloud-platform",
+            ]
+        )
+        sess = google.auth.transport.requests.AuthorizedSession(creds)
+        c = cl.Client(cl.Prod, sess)
+        for a in c.list_assignments():
+            state.log(f"Dọn phiên Colab cũ: {a.endpoint} ({a.accelerator.value})")
+            c.unassign(a.endpoint)
+    except Exception as exc:
+        state.log(f"Bỏ qua dọn phiên cũ: {exc}")
+
+
 async def _provision_job() -> None:
     state.ready = False
     state.error = None
@@ -176,6 +197,7 @@ async def _provision_job() -> None:
     state.progress = 20
     state.message = "Đang tìm GPU tối thiểu trên Google Colab (T4 -> L4 -> A100)..."
     state.log("[1/3] Tìm & cấp phát GPU trên Colab qua `colab` CLI...")
+    await _cleanup_orphan_sessions()
 
     session_name = "karaoke_yue2"
     allocated_gpu = None
