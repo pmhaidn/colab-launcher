@@ -187,7 +187,7 @@ async def _provision_job() -> None:
         )
         if out.strip():
             state.log(out.strip())
-        if code == 0:
+        if code == 0 or "already exists" in (out + err).lower():
             allocated_gpu = gpu
             state.gpu_type = gpu
             break
@@ -211,18 +211,21 @@ async def _provision_job() -> None:
         .replace("__WORKER_URL__", CF_WORKER_URL)
         .replace("__WORKER_SECRET__", WORKER_SECRET)
     )
-    # `colab exec` runs PYTHON, so wrap the bash bootstrap in a Python launcher
+    # `colab exec` runs PYTHON and times out if kernel is silent >30s, so stream stdout live
     wrapper = (
         "import subprocess, pathlib\n"
         f"pathlib.Path('/tmp/bootstrap.sh').write_text({bash_script!r})\n"
-        "with open('/tmp/bootstrap.log', 'w') as lf:\n"
-        "    subprocess.run(['bash', '/tmp/bootstrap.sh'], stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)\n"
-        "print(open('/tmp/bootstrap.log').read()[-6000:])\n"
+        "p = subprocess.Popen(['bash', '/tmp/bootstrap.sh'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
+        "for line in p.stdout:\n"
+        "    print(line, end='', flush=True)\n"
+        "rc = p.wait()\n"
+        "if rc != 0:\n"
+        "    raise RuntimeError(f'bootstrap exited with {rc}')\n"
     )
     script_path.write_text(wrapper, encoding="utf-8")
 
     code, out, err = await _run_cmd(
-        ["colab", "--auth", "adc", "exec", "-s", session_name, "-f", str(script_path)], timeout=1500
+        ["colab", "--auth", "adc", "exec", "--timeout", "600", "-s", session_name, "-f", str(script_path)], timeout=1500
     )
     combined = out + "\n" + err
     for ln in combined.splitlines():
