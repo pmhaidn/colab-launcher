@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -16,6 +17,7 @@ CF_WORKER_URL = os.environ.get("CF_WORKER_URL", "").rstrip("/")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")
 GPU_TIERS = ["T4", "L4", "A100"]
 KARAOKE_REPO = os.environ.get("KARAOKE_REPO", "https://github.com/pmhaidn/karaoke-maker.git")
+IDLE_TIMEOUT_SECONDS = int(os.environ.get("IDLE_TIMEOUT_SECONDS", "900"))  # 15 minutes
 
 # Application Default Credentials (authorized_user JSON from `gcloud auth application-default login`)
 ADC_JSON = os.environ.get("GOOGLE_ADC_JSON", "").strip()
@@ -146,6 +148,7 @@ class LauncherState:
     message: str = "Colab Launcher sẵn sàng nhận lệnh."
     error: Optional[str] = None
     logs: List[str] = field(default_factory=list)
+    last_activity: float = field(default_factory=time.time)
 
     def log(self, line: str) -> None:
         self.logs.append(line)
@@ -161,6 +164,8 @@ class LauncherState:
             "comfyui_url": self.tunnel_url,
             "message": self.message,
             "error": self.error,
+            "idle_seconds": int(max(0, time.time() - self.last_activity)),
+            "idle_timeout_seconds": IDLE_TIMEOUT_SECONDS,
             "logs": self.logs[-40:],
         }
 
@@ -336,6 +341,7 @@ async def _provision_job() -> None:
             state.ready = True
             state.status = "ready"
             state.progress = 100
+            state.last_activity = time.time()
             state.message = f"Colab GPU ({allocated_gpu}) & ComfyUI đã sẵn sàng!"
             return
         await asyncio.sleep(3)
@@ -381,6 +387,51 @@ async def provision(x_launcher_secret: Optional[str] = Header(default=None)):
         if _task is None or _task.done():
             _task = asyncio.create_task(_provision_job())
     return state.to_dict()
+
+
+@app.on_event("startup")
+async def _start_watchdog():
+    asyncio.create_task(_idle_watchdog())
+
+
+async def _idle_watchdog() -> None:
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if not state.ready:
+                continue
+            idle_for = time.time() - state.last_activity
+            if idle_for < IDLE_TIMEOUT_SECONDS:
+                continue
+
+            state.log(f"Không có hoạt động trong {int(idle_for)}s (>= {IDLE_TIMEOUT_SECONDS}s). Tự động tắt Colab...")
+            await _cleanup_orphan_sessions()
+            state.ready = False
+            state.status = "idle"
+            state.progress = 0
+            state.tunnel_url = None
+            state.gpu_type = None
+            state.message = "Đã tự tắt Colab sau 15 phút không sử dụng để tiết kiệm compute unit."
+
+            if CF_WORKER_URL:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        await client.post(
+                            f"{CF_WORKER_URL}/api/worker/register",
+                            json={"tunnel_url": ""},
+                            headers={"X-Worker-Secret": WORKER_SECRET},
+                        )
+                except Exception as exc:
+                    state.log(f"Cảnh báo khi xóa URL trên CF Worker: {exc}")
+        except Exception as exc:
+            state.log(f"Watchdog error: {exc}")
+
+
+@app.post("/touch")
+async def touch_activity(x_launcher_secret: Optional[str] = Header(default=None)):
+    _verify_secret(x_launcher_secret)
+    state.last_activity = time.time()
+    return {"ok": True, "last_activity": state.last_activity}
 
 
 @app.post("/refresh-backend")
