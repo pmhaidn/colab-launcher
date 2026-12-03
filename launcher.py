@@ -110,7 +110,7 @@ done
 # 2. Fallback: localhost.run (free HTTPS, no account needed)
 nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R 80:127.0.0.1:8000 nokey@localhost.run > /tmp/lhr.log 2>&1 &
 for i in $(seq 1 15); do
-  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.lhr\.life' /tmp/lhr.log | head -n 1 || true)
+  URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' /tmp/lhr.log | head -n 1 || true)
   if [ -n "$URL" ]; then
     echo "COMFYUI_READY_URL=$URL"
     exit 0
@@ -122,7 +122,7 @@ cat /tmp/lhr.log || true
 # 3. Fallback: pinggy.io
 nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -p 443 -R0:127.0.0.1:8000 a.pinggy.io > /tmp/pinggy.log 2>&1 &
 for i in $(seq 1 15); do
-  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.a\.free\.pinggy\.link' /tmp/pinggy.log | head -n 1 || true)
+  URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.(free\.pinggy\.net|pinggy-free\.link|a\.free\.pinggy\.link)' /tmp/pinggy.log | head -n 1 || true)
   if [ -n "$URL" ]; then
     echo "COMFYUI_READY_URL=$URL"
     exit 0
