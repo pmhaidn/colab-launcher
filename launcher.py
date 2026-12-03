@@ -86,16 +86,20 @@ if ! command -v cloudflared >/dev/null 2>&1; then
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
   chmod +x /usr/local/bin/cloudflared
 fi
-pkill -f "cloudflared tunnel" || true
-nohup cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-
-for i in $(seq 1 30); do
-  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | grep -v 'https://api\.trycloudflare\.com' | head -n 1 || true)
-  if [ -n "$URL" ]; then
-    echo "COMFYUI_READY_URL=$URL"
-    exit 0
-  fi
-  sleep 2
+for attempt in 1 2; do
+  pkill -f "cloudflared tunnel" || true
+  nohup cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+  for i in $(seq 1 35); do
+    URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | grep -v 'https://api\.trycloudflare\.com' | head -n 1 || true)
+    if [ -n "$URL" ]; then
+      echo "COMFYUI_READY_URL=$URL"
+      exit 0
+    fi
+    sleep 2
+  done
+  echo "Attempt $attempt cloudflared log:"
+  cat /tmp/cloudflared.log || true
+  sleep 5
 done
 
 echo "Failed to get trycloudflare URL" >&2
