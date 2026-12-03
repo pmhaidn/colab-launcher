@@ -197,16 +197,24 @@ async def _provision_job() -> None:
     state.message = f"Đã bật GPU {allocated_gpu}. Đang cài ComfyUI & tải model YuE2..."
     state.log(f"[2/3] Chạy bootstrap ComfyUI + YuE2 trên {allocated_gpu}...")
 
-    script_path = Path("/tmp/bootstrap_colab.sh")
-    script_path.write_text(
+    script_path = Path("/tmp/bootstrap_colab.py")
+    bash_script = (
         COLAB_BOOTSTRAP_SH.replace("__REPO__", KARAOKE_REPO)
         .replace("__WORKER_URL__", CF_WORKER_URL)
-        .replace("__WORKER_SECRET__", WORKER_SECRET),
-        encoding="utf-8",
+        .replace("__WORKER_SECRET__", WORKER_SECRET)
     )
+    # `colab exec` runs PYTHON, so wrap the bash bootstrap in a Python launcher
+    wrapper = (
+        "import subprocess, pathlib\n"
+        f"pathlib.Path('/tmp/bootstrap.sh').write_text({bash_script!r})\n"
+        "with open('/tmp/bootstrap.log', 'w') as lf:\n"
+        "    subprocess.run(['bash', '/tmp/bootstrap.sh'], stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)\n"
+        "print(open('/tmp/bootstrap.log').read()[-6000:])\n"
+    )
+    script_path.write_text(wrapper, encoding="utf-8")
 
     code, out, err = await _run_cmd(
-        ["colab", "exec", "-s", session_name, "-f", str(script_path)], timeout=900
+        ["colab", "exec", "-s", session_name, "-f", str(script_path)], timeout=1500
     )
     combined = out + "\n" + err
     for ln in combined.splitlines():
