@@ -80,29 +80,58 @@ cd "$APP_DIR"
 COMFYUI_URL=http://127.0.0.1:8188 nohup python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 > /tmp/app.log 2>&1 &
 sleep 4
 
-echo "[5/5] Starting Cloudflare Quick Tunnel..."
+echo "[5/5] Starting HTTPS Tunnel (cloudflared -> localhost.run -> pinggy)..."
 if ! command -v cloudflared >/dev/null 2>&1; then
   wget -q -O /usr/local/bin/cloudflared \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
   chmod +x /usr/local/bin/cloudflared
 fi
-for attempt in 1 2; do
-  pkill -f "cloudflared tunnel" || true
-  nohup cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
-  for i in $(seq 1 35); do
-    URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | grep -v 'https://api\.trycloudflare\.com' | head -n 1 || true)
-    if [ -n "$URL" ]; then
-      echo "COMFYUI_READY_URL=$URL"
-      exit 0
-    fi
-    sleep 2
-  done
-  echo "Attempt $attempt cloudflared log:"
-  cat /tmp/cloudflared.log || true
-  sleep 5
+
+pkill -f "cloudflared tunnel" || true
+pkill -f "localhost.run" || true
+pkill -f "pinggy.io" || true
+
+# 1. Try cloudflared quick tunnel (fail fast if 429)
+nohup cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+for i in $(seq 1 12); do
+  if grep -q "status 429" /tmp/cloudflared.log 2>/dev/null; then
+    echo "cloudflared returned 429, switching to SSH tunnel..."
+    pkill -f "cloudflared tunnel" || true
+    break
+  fi
+  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | grep -v 'https://api\.trycloudflare\.com' | head -n 1 || true)
+  if [ -n "$URL" ]; then
+    echo "COMFYUI_READY_URL=$URL"
+    exit 0
+  fi
+  sleep 2
 done
 
-echo "Failed to get trycloudflare URL" >&2
+# 2. Fallback: localhost.run (free HTTPS, no account needed)
+nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -R 80:127.0.0.1:8000 nokey@localhost.run > /tmp/lhr.log 2>&1 &
+for i in $(seq 1 15); do
+  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.lhr\.life' /tmp/lhr.log | head -n 1 || true)
+  if [ -n "$URL" ]; then
+    echo "COMFYUI_READY_URL=$URL"
+    exit 0
+  fi
+  sleep 2
+done
+cat /tmp/lhr.log || true
+
+# 3. Fallback: pinggy.io
+nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ServerAliveInterval=30 -p 443 -R0:127.0.0.1:8000 a.pinggy.io > /tmp/pinggy.log 2>&1 &
+for i in $(seq 1 15); do
+  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.a\.free\.pinggy\.link' /tmp/pinggy.log | head -n 1 || true)
+  if [ -n "$URL" ]; then
+    echo "COMFYUI_READY_URL=$URL"
+    exit 0
+  fi
+  sleep 2
+done
+cat /tmp/pinggy.log || true
+
+echo "Failed to get any HTTPS tunnel URL" >&2
 exit 1
 '''
 
@@ -146,22 +175,43 @@ def _verify_secret(x_launcher_secret: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid X-Launcher-Secret")
 
 
-async def _run_cmd(cmd: List[str], timeout: int = 120) -> tuple[int, str, str]:
+async def _run_cmd(cmd: List[str], timeout: int = 120, stream: bool = False) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT if stream else asyncio.subprocess.PIPE,
     )
+    if not stream:
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return 124, "", "Timed out"
+        return (
+            proc.returncode or 0,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+        )
+
+    lines: List[str] = []
+    async def _read():
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            if line:
+                lines.append(line)
+                state.log(line)
+        await proc.wait()
+
     try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        await asyncio.wait_for(_read(), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        return 124, "", "Timed out"
-    return (
-        proc.returncode or 0,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
+        return 124, "\n".join(lines), "Timed out"
+    return proc.returncode or 0, "\n".join(lines), ""
 
 
 async def _check_tunnel_alive(url: str) -> bool:
@@ -251,12 +301,11 @@ async def _provision_job() -> None:
     script_path.write_text(wrapper, encoding="utf-8")
 
     code, out, err = await _run_cmd(
-        ["colab", "--auth", "adc", "exec", "--timeout", "600", "-s", session_name, "-f", str(script_path)], timeout=1500
+        ["colab", "--auth", "adc", "exec", "--timeout", "600", "-s", session_name, "-f", str(script_path)],
+        timeout=1500,
+        stream=True,
     )
     combined = out + "\n" + err
-    for ln in combined.splitlines():
-        if ln.strip():
-            state.log(ln.strip())
 
     m = re.search(r"COMFYUI_READY_URL=(https://(?!api\.)[^\s]+)", combined)
     if not m:
