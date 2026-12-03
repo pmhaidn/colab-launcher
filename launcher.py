@@ -15,6 +15,7 @@ LAUNCHER_SECRET = os.environ.get("LAUNCHER_SECRET", "")
 CF_WORKER_URL = os.environ.get("CF_WORKER_URL", "").rstrip("/")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "")
 GPU_TIERS = ["T4", "L4", "A100"]
+KARAOKE_REPO = os.environ.get("KARAOKE_REPO", "https://github.com/pmhaidn/karaoke-maker.git")
 
 # Persist colab-cli OAuth token if provided via env var
 COLAB_TOKEN_JSON = os.environ.get("COLAB_TOKEN_JSON", "").strip()
@@ -54,11 +55,22 @@ if [ ! -f "$COMFY_DIR/models/audio_encoders/sheetsage2_bf16.safetensors" ]; then
     "https://huggingface.co/Comfy-Org/YuE2/resolve/main/audio_encoders/sheetsage2_bf16.safetensors"
 fi
 
-echo "[4/5] Starting ComfyUI (port 8188)..."
-apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+echo "[4/5] Installing app (FFmpeg, fonts, backend) & LoRA..."
+apt-get update -qq && apt-get install -y -qq ffmpeg fonts-liberation fonts-dejavu-core >/dev/null 2>&1 || true
+if [ -d "$APP_DIR/.git" ]; then git -C "$APP_DIR" pull -q || true; else git clone -q --depth 1 __REPO__ "$APP_DIR"; fi
+pip install -q -r "$APP_DIR/requirements.txt"
+LORA="$COMFY_DIR/models/loras/ar_lora_inst_v3abc_comfyui.safetensors"
+if [ ! -s "$LORA" ]; then
+  curl -fsSL -H "X-Worker-Secret: __WORKER_SECRET__" -o "$LORA" "__WORKER_URL__/api/worker/lora" || echo "WARN: LoRA download failed"
+fi
+ls -la "$LORA" || true
 pkill -f "main.py --listen" || true
-nohup python "$COMFY_DIR/main.py" --listen 0.0.0.0 --port 8188 --enable-cors-header > /tmp/comfyui.log 2>&1 &
+pkill -f "uvicorn backend.app" || true
+nohup python "$COMFY_DIR/main.py" --listen 127.0.0.1 --port 8188 > /tmp/comfyui.log 2>&1 &
 sleep 8
+cd "$APP_DIR"
+COMFYUI_URL=http://127.0.0.1:8188 nohup python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 > /tmp/app.log 2>&1 &
+sleep 4
 
 echo "[5/5] Starting Cloudflare Quick Tunnel..."
 if ! command -v cloudflared >/dev/null 2>&1; then
@@ -67,7 +79,7 @@ if ! command -v cloudflared >/dev/null 2>&1; then
   chmod +x /usr/local/bin/cloudflared
 fi
 pkill -f "cloudflared tunnel" || true
-nohup cloudflared tunnel --url http://127.0.0.1:8188 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+nohup cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
 
 for i in $(seq 1 30); do
   URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
@@ -143,8 +155,8 @@ async def _run_cmd(cmd: List[str], timeout: int = 120) -> tuple[int, str, str]:
 async def _check_tunnel_alive(url: str) -> bool:
     try:
         async with httpx.AsyncClient(timeout=6.0) as client:
-            r = await client.get(f"{url.rstrip('/')}/system_stats")
-            return r.status_code == 200
+            r = await client.get(f"{url.rstrip('/')}/api/colab/status")
+            return r.status_code == 200 and bool(r.json().get("ready"))
     except Exception:
         return False
 
@@ -186,7 +198,12 @@ async def _provision_job() -> None:
     state.log(f"[2/3] Chạy bootstrap ComfyUI + YuE2 trên {allocated_gpu}...")
 
     script_path = Path("/tmp/bootstrap_colab.sh")
-    script_path.write_text(COLAB_BOOTSTRAP_SH, encoding="utf-8")
+    script_path.write_text(
+        COLAB_BOOTSTRAP_SH.replace("__REPO__", KARAOKE_REPO)
+        .replace("__WORKER_URL__", CF_WORKER_URL)
+        .replace("__WORKER_SECRET__", WORKER_SECRET),
+        encoding="utf-8",
+    )
 
     code, out, err = await _run_cmd(
         ["colab", "exec", "-s", session_name, "-f", str(script_path)], timeout=900
