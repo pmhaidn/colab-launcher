@@ -79,7 +79,7 @@ pkill -f "uvicorn backend.app" || true
 nohup python "$COMFY_DIR/main.py" --listen 127.0.0.1 --port 8188 > /tmp/comfyui.log 2>&1 &
 sleep 8
 cd "$APP_DIR"
-COMFYUI_URL=http://127.0.0.1:8188 nohup python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 > /tmp/app.log 2>&1 &
+nohup bash -c 'while true; do COMFYUI_URL=http://127.0.0.1:8188 python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 >> /tmp/app.log 2>&1; sleep 2; done' >/dev/null 2>&1 &
 sleep 4
 
 echo "[5/5] Starting HTTPS Tunnel (cloudflared -> localhost.run -> pinggy)..."
@@ -366,11 +366,17 @@ async def health():
 @app.get("/status")
 async def get_status(x_launcher_secret: Optional[str] = Header(default=None)):
     _verify_secret(x_launcher_secret)
-    if state.tunnel_url and not state.ready:
-        if await _check_tunnel_alive(state.tunnel_url):
+    if state.tunnel_url:
+        alive = await _check_tunnel_alive(state.tunnel_url)
+        if alive and not state.ready:
             state.ready = True
             state.status = "ready"
             state.progress = 100
+        elif not alive and state.ready:
+            state.ready = False
+            state.status = "idle"
+            state.progress = 0
+            state.message = "Kết nối Colab vừa bị ngắt. Bấm Bật lại Colab để kết nối lại."
     return state.to_dict()
 
 
