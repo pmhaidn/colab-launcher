@@ -306,3 +306,24 @@ async def provision(x_launcher_secret: Optional[str] = Header(default=None)):
         if _task is None or _task.done():
             _task = asyncio.create_task(_provision_job())
     return state.to_dict()
+
+
+@app.post("/refresh-backend")
+async def refresh_backend(x_launcher_secret: Optional[str] = Header(default=None)):
+    _verify_secret(x_launcher_secret)
+    py_cmd = (
+        "import subprocess, os\n"
+        "subprocess.run(['git','-C','/content/karaoke_worker','pull'], check=True)\n"
+        "subprocess.run(['pkill','-f','uvicorn backend.app'])\n"
+        "env = {**os.environ, 'COMFYUI_URL': 'http://127.0.0.1:8188'}\n"
+        "subprocess.Popen(['python','-m','uvicorn','backend.app:app','--host','127.0.0.1','--port','8000'], "
+        "cwd='/content/karaoke_worker', env=env, stdout=open('/tmp/app.log','w'), stderr=subprocess.STDOUT)\n"
+        "print('BACKEND_REFRESHED')\n"
+    )
+    p = Path("/tmp/refresh_backend.py")
+    p.write_text(py_cmd, encoding="utf-8")
+    code, out, err = await _run_cmd(
+        ["colab", "--auth", "adc", "exec", "--timeout", "120", "-s", "karaoke_yue2", "-f", str(p)],
+        timeout=150,
+    )
+    return {"ok": code == 0, "out": out[-1000:], "err": err[-1000:]}
