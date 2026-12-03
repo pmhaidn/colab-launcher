@@ -1,0 +1,272 @@
+import asyncio
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional
+
+import httpx
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI(title="Colab CLI Launcher for Coolify", version="1.0.0")
+
+LAUNCHER_SECRET = os.environ.get("LAUNCHER_SECRET", "")
+CF_WORKER_URL = os.environ.get("CF_WORKER_URL", "").rstrip("/")
+WORKER_SECRET = os.environ.get("WORKER_SECRET", "")
+GPU_TIERS = ["T4", "L4", "A100"]
+
+# Persist colab-cli OAuth token if provided via env var
+COLAB_TOKEN_JSON = os.environ.get("COLAB_TOKEN_JSON", "").strip()
+if COLAB_TOKEN_JSON:
+    cfg_dir = Path.home() / ".config" / "colab-cli"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "token.json").write_text(COLAB_TOKEN_JSON, encoding="utf-8")
+
+COLAB_BOOTSTRAP_SH = r'''#!/usr/bin/env bash
+set -euo pipefail
+
+COMFY_DIR="/content/ComfyUI"
+APP_DIR="/content/karaoke_worker"
+
+echo "[1/5] Checking GPU..."
+nvidia-smi || true
+
+if [ ! -d "$COMFY_DIR" ]; then
+  echo "[2/5] Installing ComfyUI..."
+  git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+  pip install -q -r "$COMFY_DIR/requirements.txt"
+fi
+
+echo "[3/5] Installing rgthree-comfy & YuE2 models..."
+mkdir -p "$COMFY_DIR/custom_nodes" "$COMFY_DIR/models/checkpoints" "$COMFY_DIR/models/audio_encoders" "$COMFY_DIR/models/loras"
+if [ ! -d "$COMFY_DIR/custom_nodes/rgthree-comfy" ]; then
+  git clone --depth 1 https://github.com/rgthree/rgthree-comfy.git "$COMFY_DIR/custom_nodes/rgthree-comfy"
+fi
+
+if [ ! -f "$COMFY_DIR/models/checkpoints/yue2_3b_int8_convrot.safetensors" ]; then
+  wget -q -O "$COMFY_DIR/models/checkpoints/yue2_3b_int8_convrot.safetensors" \
+    "https://huggingface.co/Comfy-Org/YuE2/resolve/main/checkpoints/yue2_3b_int8_convrot.safetensors"
+fi
+
+if [ ! -f "$COMFY_DIR/models/audio_encoders/sheetsage2_bf16.safetensors" ]; then
+  wget -q -O "$COMFY_DIR/models/audio_encoders/sheetsage2_bf16.safetensors" \
+    "https://huggingface.co/Comfy-Org/YuE2/resolve/main/audio_encoders/sheetsage2_bf16.safetensors"
+fi
+
+echo "[4/5] Starting ComfyUI (port 8188)..."
+apt-get update -qq && apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+pkill -f "main.py --listen" || true
+nohup python "$COMFY_DIR/main.py" --listen 0.0.0.0 --port 8188 --enable-cors-header > /tmp/comfyui.log 2>&1 &
+sleep 8
+
+echo "[5/5] Starting Cloudflare Quick Tunnel..."
+if ! command -v cloudflared >/dev/null 2>&1; then
+  wget -q -O /usr/local/bin/cloudflared \
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+  chmod +x /usr/local/bin/cloudflared
+fi
+pkill -f "cloudflared tunnel" || true
+nohup cloudflared tunnel --url http://127.0.0.1:8188 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+
+for i in $(seq 1 30); do
+  URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+  if [ -n "$URL" ]; then
+    echo "COMFYUI_READY_URL=$URL"
+    exit 0
+  fi
+  sleep 2
+done
+
+echo "Failed to get trycloudflare URL" >&2
+exit 1
+'''
+
+
+@dataclass
+class LauncherState:
+    status: str = "idle"
+    ready: bool = False
+    progress: int = 0
+    gpu_type: Optional[str] = None
+    tunnel_url: Optional[str] = None
+    message: str = "Colab Launcher sẵn sàng nhận lệnh."
+    error: Optional[str] = None
+    logs: List[str] = field(default_factory=list)
+
+    def log(self, line: str) -> None:
+        self.logs.append(line)
+        if len(self.logs) > 150:
+            self.logs = self.logs[-150:]
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "ready": self.ready,
+            "progress": self.progress,
+            "gpu_type": self.gpu_type,
+            "comfyui_url": self.tunnel_url,
+            "message": self.message,
+            "error": self.error,
+            "logs": self.logs[-40:],
+        }
+
+
+state = LauncherState()
+_lock = asyncio.Lock()
+_task: Optional[asyncio.Task] = None
+
+
+def _verify_secret(x_launcher_secret: Optional[str]) -> None:
+    if LAUNCHER_SECRET and x_launcher_secret != LAUNCHER_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid X-Launcher-Secret")
+
+
+async def _run_cmd(cmd: List[str], timeout: int = 120) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 124, "", "Timed out"
+    return (
+        proc.returncode or 0,
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
+
+
+async def _check_tunnel_alive(url: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.get(f"{url.rstrip('/')}/system_stats")
+            return r.status_code == 200
+    except Exception:
+        return False
+
+
+async def _provision_job() -> None:
+    state.ready = False
+    state.error = None
+    state.status = "searching_gpu"
+    state.progress = 20
+    state.message = "Đang tìm GPU tối thiểu trên Google Colab (T4 -> L4 -> A100)..."
+    state.log("[1/3] Tìm & cấp phát GPU trên Colab qua `colab` CLI...")
+
+    session_name = "karaoke_yue2"
+    allocated_gpu = None
+
+    for gpu in GPU_TIERS:
+        state.log(f"Thử `colab new -s {session_name} --gpu {gpu}`...")
+        code, out, err = await _run_cmd(
+            ["colab", "new", "-s", session_name, "--gpu", gpu], timeout=120
+        )
+        if out.strip():
+            state.log(out.strip())
+        if code == 0:
+            allocated_gpu = gpu
+            state.gpu_type = gpu
+            break
+        state.log(f"GPU {gpu} thất bại: {err.strip() or 'unknown error'}")
+
+    if not allocated_gpu:
+        state.status = "error"
+        state.progress = 0
+        state.error = "Không cấp phát được GPU Colab. Kiểm tra `colab auth` hoặc token trong container."
+        state.message = state.error
+        return
+
+    state.status = "installing_comfyui"
+    state.progress = 55
+    state.message = f"Đã bật GPU {allocated_gpu}. Đang cài ComfyUI & tải model YuE2..."
+    state.log(f"[2/3] Chạy bootstrap ComfyUI + YuE2 trên {allocated_gpu}...")
+
+    script_path = Path("/tmp/bootstrap_colab.sh")
+    script_path.write_text(COLAB_BOOTSTRAP_SH, encoding="utf-8")
+
+    code, out, err = await _run_cmd(
+        ["colab", "exec", "-s", session_name, "-f", str(script_path)], timeout=900
+    )
+    combined = out + "\n" + err
+    for ln in combined.splitlines():
+        if ln.strip():
+            state.log(ln.strip())
+
+    m = re.search(r"COMFYUI_READY_URL=(https://[^\s]+)", combined)
+    if not m:
+        state.status = "error"
+        state.error = "Không lấy được Tunnel URL từ Colab."
+        state.message = state.error
+        return
+
+    tunnel_url = m.group(1).strip().rstrip("/")
+    state.tunnel_url = tunnel_url
+    state.progress = 90
+    state.message = "Đang xác nhận ComfyUI & đăng ký với Cloudflare Worker..."
+    state.log(f"[3/3] Tunnel URL: {tunnel_url}")
+
+    if CF_WORKER_URL:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(
+                    f"{CF_WORKER_URL}/api/worker/register",
+                    json={"tunnel_url": tunnel_url, "gpu_type": allocated_gpu},
+                    headers={"X-Worker-Secret": WORKER_SECRET},
+                )
+        except Exception as exc:
+            state.log(f"Cảnh báo: không tự đăng ký được vào CF Worker: {exc}")
+
+    for _ in range(10):
+        if await _check_tunnel_alive(tunnel_url):
+            state.ready = True
+            state.status = "ready"
+            state.progress = 100
+            state.message = f"Colab GPU ({allocated_gpu}) & ComfyUI đã sẵn sàng!"
+            return
+        await asyncio.sleep(3)
+
+    state.status = "error"
+    state.error = "Đã mở Tunnel nhưng ComfyUI chưa phản hồi."
+    state.message = state.error
+
+
+@app.get("/health")
+async def health():
+    token_exists = (Path.home() / ".config" / "colab-cli" / "token.json").exists()
+    return {
+        "ok": True,
+        "service": "colab-cli-launcher",
+        "colab_token_configured": token_exists,
+        "ready": state.ready,
+        "tunnel_url": state.tunnel_url,
+    }
+
+
+@app.get("/status")
+async def get_status(x_launcher_secret: Optional[str] = Header(default=None)):
+    _verify_secret(x_launcher_secret)
+    if state.tunnel_url and not state.ready:
+        if await _check_tunnel_alive(state.tunnel_url):
+            state.ready = True
+            state.status = "ready"
+            state.progress = 100
+    return state.to_dict()
+
+
+@app.post("/provision")
+async def provision(x_launcher_secret: Optional[str] = Header(default=None)):
+    _verify_secret(x_launcher_secret)
+    async with _lock:
+        if state.tunnel_url and await _check_tunnel_alive(state.tunnel_url):
+            state.ready = True
+            state.status = "ready"
+            state.progress = 100
+            return state.to_dict()
+        global _task
+        if _task is None or _task.done():
+            _task = asyncio.create_task(_provision_job())
+    return state.to_dict()
